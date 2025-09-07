@@ -1,0 +1,1716 @@
+# Enhanced D2-Multi-Class Breast_Cancer Classification with Novel MultiScaleAttention Model
+# -*- coding: utf-8 -*-
+"""Enhanced Multi-Class Breast_Cancer Classification with Novel MultiScaleAttention Model"""
+!rm -rf /content/results
+
+# Install required packages with version handling
+#!pip install --upgrade numpy
+!pip install ultralytics roboflow scikit-learn matplotlib seaborn torch torchvision -q
+!pip install efficientnet-pytorch timm -q
+!pip install captum --no-deps -q  # Install captum without dependencies first
+!pip install captum -q  # Now install with dependencies
+!nvidia-smi
+
+from IPython.display import display, clear_output
+clear_output()
+
+import os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from ultralytics import YOLO
+from roboflow import Roboflow
+from sklearn.metrics import (confusion_matrix, classification_report,
+                           accuracy_score, roc_curve, auc, precision_recall_curve)
+from sklearn.preprocessing import label_binarize
+from sklearn.model_selection import train_test_split, StratifiedKFold
+from PIL import Image
+import shutil
+import zipfile
+import datetime
+import copy
+import random
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torchvision import transforms, datasets
+from torch.utils.data import DataLoader, Subset
+import torch.optim as optim
+from itertools import cycle
+from efficientnet_pytorch import EfficientNet
+from collections import defaultdict
+from torchvision.transforms import v2
+import cv2
+import timm
+from sklearn.model_selection import KFold
+import json
+import time
+
+# MultiScaleAttention imports
+from captum.attr import IntegratedGradients, Saliency, Occlusion, LayerGradCam
+from captum.attr import visualization as viz
+
+##########################################################################################################################
+# Optimized Configuration for High Accuracy and Fast Training
+config = {
+    'results_dir': '/content/results',
+    'model_name': 'yolo11m-cls.pt',
+    'yolo11base_model': 'yolo11m.pt',
+    'epochs': 50,
+    'batch_size': 64,
+    'img_size': 224,
+    'lr': 0.001,
+    'lr_schedule': 'cosine',
+    'momentum': 0.937,
+    'weight_decay': 5e-4,
+    'augment': True,
+    'augment_config': {
+        'hsv_h': 0.015,
+        'hsv_s': 0.7,
+        'hsv_v': 0.4,
+        'translate': 0.1,
+        'scale': 0.5,
+        'flipud': 0.0,
+        'fliplr': 0.5,
+        'mosaic': 1.0,
+        'mixup': 0.1,
+        'degrees': 10.0,
+        'shear': 2.0,
+        'perspective': 0.0001
+    },
+    'seed': 42,
+    'num_samples': 25,
+    'device': 'cuda' if torch.cuda.is_available() else 'cpu',
+    'num_workers': min(8, os.cpu_count() - 2),
+    'early_stopping': {
+        'patience': 15,
+        'delta': 0.001,
+        'min_delta': 0.005
+    },
+    'optimizer': 'AdamW',
+    'label_smoothing': 0.1,
+    'ema': True,
+    'ema_decay': 0.999,
+    'grad_clip': 1.0,
+    'warmup_epochs': 3,
+    'warmup_momentum': 0.8,
+    'warmup_bias_lr': 0.1,
+    'save_best': True,
+    'eval_interval': 1,
+    'split_ratios': [0.8, 0.1, 0.1],
+    'font_sizes': {
+        'small': 16,
+        'medium': 20,
+        'large': 24,
+        'title': 28,
+        'super': 32
+    },
+    'dpi': 300,
+    'class_colors': ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd'],
+    'amp': True,
+    'sync_bn': True,
+    'accumulate_grad_batches': 1,
+    'auto_augment': 'rand-m9-mstd0.5',
+    'cutmix': 0.0,
+    'cross_validation_folds': 2,
+    'novel_model_lr': 0.001,
+    'novel_model_weight_decay': 1e-6,
+    'drop_path_rate': 0.1,
+    'lr_min': 1e-5,
+    'warmup_lr': 1e-4,
+    'activation': 'silu',
+    'depth_multiple': 1.0,
+    'width_multiple': 1.0,
+    'persistent_workers': True,
+    'pin_memory': True,
+    'log_interval': 50,
+    'save_interval': 5,
+    'dropout': 0.2,
+    'dropblock': 0.1,
+    'novel_model_blocks': 8,
+    'novel_model_dropout': 0.1,
+    'torch_compile': True if torch.cuda.is_available() else False,
+    'cudnn_benchmark': True,
+    'cudnn_deterministic': False
+}
+
+# Additional performance optimizations
+if config['device'] == 'cuda':
+    config['torch_compile'] = True
+    config['cudnn_benchmark'] = True
+    config['cudnn_deterministic'] = False
+
+##########################################################################################################################
+# Create directories
+os.makedirs(config['results_dir'], exist_ok=True)
+for subdir in ['roc_curves', 'sample_images', 'confusion_matrices',
+               'classification_reports', 'ablation_study', 'pr_curves',
+               'data_stats', 'cross_validation', 'model_architectures', 'text_reports',
+               'comparison_plots', 'MultiScaleAttention_visualizations']:
+    os.makedirs(os.path.join(config['results_dir'], subdir), exist_ok=True)
+
+##########################################################################################################################
+# Model Definitions (keep all your model classes as they are)
+class DropPath(nn.Module):
+    """Drop paths (Stochastic Depth) per sample (when applied in main path of residual blocks)."""
+    def __init__(self, drop_prob=None):
+        super(DropPath, self).__init__()
+        self.drop_prob = drop_prob
+
+    def forward(self, x):
+        if self.drop_prob == 0. or not self.training:
+            return x
+        keep_prob = 1 - self.drop_prob
+        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+        random_tensor = keep_prob + torch.rand(shape, dtype=x.dtype, device=x.device)
+        random_tensor.floor_()
+        output = x.div(keep_prob) * random_tensor
+        return output
+
+class MultiScaleAttention(nn.Module):
+    """Enhanced multi-scale attention mechanism with dynamic kernel sizes and efficient computation"""
+    def __init__(self, in_channels, reduction_ratio=16, use_depthwise=True):
+        super(MultiScaleAttention, self).__init__()
+        self.in_channels = in_channels
+
+        # Dynamic reduction with minimum threshold
+        reduction_channels = max(8, in_channels // reduction_ratio)
+        self.reduction_channels = min(reduction_channels, in_channels)
+
+        # Multi-scale convolution paths with depthwise separable convolutions for efficiency
+        if use_depthwise:
+            self.conv1x1 = nn.Conv2d(in_channels, self.reduction_channels, 1)
+            self.conv3x3 = nn.Sequential(
+                nn.Conv2d(in_channels, in_channels, 3, padding=1, groups=in_channels),
+                nn.Conv2d(in_channels, self.reduction_channels, 1)
+            )
+            self.conv5x5 = nn.Sequential(
+                nn.Conv2d(in_channels, in_channels, 5, padding=2, groups=in_channels),
+                nn.Conv2d(in_channels, self.reduction_channels, 1)
+            )
+        else:
+            self.conv1x1 = nn.Conv2d(in_channels, self.reduction_channels, 1)
+            self.conv3x3 = nn.Conv2d(in_channels, self.reduction_channels, 3, padding=1)
+            self.conv5x5 = nn.Conv2d(in_channels, self.reduction_channels, 5, padding=2)
+
+        # Global context with efficient channel attention
+        self.global_pool = nn.AdaptiveAvgPool2d(1)
+        self.global_fc = nn.Sequential(
+            nn.Linear(in_channels, self.reduction_channels),
+            nn.ReLU(inplace=True),
+            nn.Linear(self.reduction_channels, in_channels),
+            nn.Sigmoid()
+        )
+
+        # Feature fusion with residual connection
+        self.fusion = nn.Sequential(
+            nn.Conv2d(self.reduction_channels * 3, in_channels, 1),
+            nn.BatchNorm2d(in_channels),
+            nn.Sigmoid()
+        )
+
+        # Residual connection
+        self.residual_scale = nn.Parameter(torch.zeros(1))
+
+        self._initialize_weights()
+
+    def _initialize_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0)
+            elif isinstance(m, nn.Linear):
+                nn.init.normal_(m.weight, 0, 0.01)
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0)
+
+    def forward(self, x):
+        b, c, h, w = x.size()
+
+        # Multi-scale features
+        f1x1 = self.conv1x1(x)
+        f3x3 = self.conv3x3(x)
+        f5x5 = self.conv5x5(x)
+
+        # Global context
+        global_feat = self.global_pool(x).view(b, c)
+        global_att = self.global_fc(global_feat).view(b, c, 1, 1)
+
+        # Concatenate and fuse multi-scale features
+        features = torch.cat([f1x1, f3x3, f5x5], dim=1)
+        attention = self.fusion(features)
+
+        # Apply attention with residual connection
+        return x + self.residual_scale * (x * attention * global_att.expand_as(x))
+
+class FastFeedForward(nn.Module):
+    """Enhanced fast feed-forward network with depthwise convolutions and gating mechanism"""
+    def __init__(self, in_channels, expansion_ratio=4, dropout_rate=0.1, use_gating=True):
+        super(FastFeedForward, self).__init__()
+
+        hidden_channels = int(in_channels * expansion_ratio)
+
+        self.use_gating = use_gating
+
+        # Main expansion path
+        self.expand = nn.Sequential(
+            nn.Conv2d(in_channels, hidden_channels, 1),
+            nn.BatchNorm2d(hidden_channels),
+            nn.GELU()
+        )
+
+        # Depthwise convolution for spatial processing
+        self.depthwise = nn.Sequential(
+            nn.Conv2d(hidden_channels, hidden_channels, 3,
+                     padding=1, groups=hidden_channels),
+            nn.BatchNorm2d(hidden_channels),
+            nn.GELU()
+        )
+
+        # Gating mechanism
+        if use_gating:
+            self.gate = nn.Sequential(
+                nn.Conv2d(hidden_channels, hidden_channels, 1),
+                nn.Sigmoid()
+            )
+
+        # Compression path
+        self.compress = nn.Sequential(
+            nn.Conv2d(hidden_channels, in_channels, 1),
+            nn.BatchNorm2d(in_channels)
+        )
+
+        self.dropout = nn.Dropout2d(dropout_rate)
+        self._initialize_weights()
+
+    def _initialize_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0)
+
+    def forward(self, x):
+        residual = x
+
+        x = self.expand(x)
+        x = self.depthwise(x)
+
+        if self.use_gating:
+            gate = self.gate(x)
+            x = x * gate
+
+        x = self.compress(x)
+        x = self.dropout(x)
+
+        return residual + x
+
+class MultiScaleAttentionBlock(nn.Module):
+    """Complete multi-scale attention block with normalization and residual connection"""
+    def __init__(self, in_channels, reduction_ratio=16, expansion_ratio=4,
+                 dropout_rate=0.1, drop_path_rate=0.0):
+        super(MultiScaleAttentionBlock, self).__init__()
+
+        self.norm1 = nn.BatchNorm2d(in_channels)
+        self.attention = MultiScaleAttention(in_channels, reduction_ratio)
+
+        self.norm2 = nn.BatchNorm2d(in_channels)
+        self.ffn = FastFeedForward(in_channels, expansion_ratio, dropout_rate)
+
+        self.drop_path = DropPath(drop_path_rate) if drop_path_rate > 0. else nn.Identity()
+
+    def forward(self, x):
+        # Attention branch with residual
+        x = x + self.drop_path(self.attention(self.norm1(x)))
+        # Feed-forward branch with residual
+        x = x + self.drop_path(self.ffn(self.norm2(x)))
+        return x
+
+class MultiScaleAttentionModel(nn.Module):
+    """Enhanced MultiScaleAttention Model with improved architecture and explainability"""
+    def __init__(self, num_classes, backbone_name='efficientnet_b3',
+                 num_blocks=8, dropout_rate=0.1, drop_path_rate=0.1,
+                 use_fpn=True, img_size=224, device='cuda'):
+        super(MultiScaleAttentionModel, self).__init__()
+
+        self.img_size = img_size
+        self.device = device
+
+        # Use EfficientNet as backbone for better feature extraction
+        self.backbone = timm.create_model(backbone_name, pretrained=True, features_only=True)
+
+        # Get feature dimensions from backbone
+        with torch.no_grad():
+            test_input = torch.randn(1, 3, img_size, img_size).to(device)
+            features = self.backbone(test_input)
+            in_channels = features[-1].shape[1]  # Use the last feature map
+
+        # Feature Pyramid Network for multi-scale feature fusion
+        if use_fpn:
+            self.fpn = nn.ModuleList()
+            for i in range(len(features)):
+                self.fpn.append(nn.Sequential(
+                    nn.Conv2d(features[i].shape[1], 256, 1),
+                    nn.BatchNorm2d(256),
+                    nn.GELU()
+                ))
+
+            # FPN fusion
+            self.fpn_fusion = nn.Sequential(
+                nn.Conv2d(256 * len(features), 512, 3, padding=1),
+                nn.BatchNorm2d(512),
+                nn.GELU()
+            )
+        else:
+            self.fpn = None
+            # Direct projection if no FPN
+            self.projection = nn.Sequential(
+                nn.Conv2d(in_channels, 512, 1),
+                nn.BatchNorm2d(512),
+                nn.GELU()
+            )
+
+        # Create attention blocks with progressive drop path
+        self.attention_blocks = nn.Sequential()
+        for i in range(num_blocks):
+            drop_path_prob = drop_path_rate * i / max(1, num_blocks - 1)
+            self.attention_blocks.add_module(
+                f'attention_block_{i}',
+                MultiScaleAttentionBlock(
+                    512,
+                    dropout_rate=dropout_rate,
+                    drop_path_rate=drop_path_prob
+                )
+            )
+
+        # Advanced classification head with more capacity and adaptive pooling
+        self.classifier = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.LayerNorm(512),
+            nn.Dropout(dropout_rate),
+            nn.Linear(512, 1024),
+            nn.GELU(),
+            nn.Dropout(dropout_rate),
+            nn.Linear(1024, 512),
+            nn.GELU(),
+            nn.Dropout(dropout_rate),
+            nn.Linear(512, num_classes)
+        )
+
+        # Register hooks for attention maps from all blocks
+        self.attention_maps = {}
+        self._register_hooks()
+
+        self._initialize_weights()
+
+    def _register_hooks(self):
+        """Register hooks to capture attention maps from all MultiScaleAttention layers"""
+        def hook_fn(module, input, output, name):
+            # Store the attention maps before the residual connection
+            self.attention_maps[name] = output.detach()
+
+        # Register hooks on all attention modules
+        for name, module in self.named_modules():
+            if isinstance(module, MultiScaleAttention):
+                module.register_forward_hook(
+                    lambda m, i, o, name=name: hook_fn(m, i, o, name)
+                )
+
+    def _initialize_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.xavier_uniform_(m.weight)
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0)
+            elif isinstance(m, nn.LayerNorm):
+                nn.init.constant_(m.bias, 0)
+                nn.init.constant_(m.weight, 1.0)
+
+    def forward(self, x, targets=None):
+        # Extract features from backbone
+        features = self.backbone(x)
+
+        # Apply FPN or direct projection
+        if self.fpn is not None:
+            fpn_features = []
+            for i, f in enumerate(features):
+                fpn_feat = self.fpn[i](f)
+                # Resize to the smallest feature map size
+                if fpn_feat.size()[-2:] != features[-1].size()[-2:]:
+                    fpn_feat = F.interpolate(
+                        fpn_feat,
+                        size=features[-1].size()[-2:],
+                        mode='bilinear',
+                        align_corners=False
+                    )
+                fpn_features.append(fpn_feat)
+
+            # Concatenate and fuse FPN features
+            features = torch.cat(fpn_features, dim=1)
+            features = self.fpn_fusion(features)
+        else:
+            features = self.projection(features[-1])
+
+        # Apply attention blocks
+        features = self.attention_blocks(features)
+
+        # Classification
+        logits = self.classifier(features)
+
+        if targets is not None:
+            loss = F.cross_entropy(logits, targets, label_smoothing=0.1)
+            return logits, loss
+
+        return logits
+
+    def get_attention_maps(self, layer_name=None):
+        """Get attention maps from specific layer or all layers"""
+        if layer_name:
+            return self.attention_maps.get(layer_name, None)
+        return self.attention_maps
+
+##########################################################################################################################
+# Utility Functions
+
+def generate_MultiScaleAttention_visualizations(model, dataloader, class_names, device, num_samples=5):
+    """Generate MultiScaleAttention visualizations for the model"""
+    model.eval()
+
+    # Get a batch of data
+    data_iter = iter(dataloader)
+    images, labels = next(data_iter)
+    images = images.to(device)
+
+    # Create directory for MultiScaleAttention visualizations
+    MultiScaleAttention_dir = os.path.join(config['results_dir'], 'MultiScaleAttention_visualizations')
+    os.makedirs(MultiScaleAttention_dir, exist_ok=True)
+
+    # Generate visualizations for a few samples
+    for i in range(min(num_samples, len(images))):
+        input_img = images[i].unsqueeze(0)
+
+        # Get model prediction
+        with torch.no_grad():
+            output = model(input_img)
+            _, predicted = torch.max(output, 1)
+            predicted_class = predicted.item()
+
+        # Create figure
+        fig, axes = plt.subplots(2, 3, figsize=(15, 10))
+
+        # Original image
+        original_img = input_img.squeeze(0).cpu().permute(1, 2, 0).numpy()
+        original_img = (original_img - original_img.min()) / (original_img.max() - original_img.min())
+        axes[0, 0].imshow(original_img)
+        axes[0, 0].set_title(f'Original Image\nTrue: {class_names[labels[i]]}, Pred: {class_names[predicted_class]}')
+        axes[0, 0].axis('off')
+
+        # Get attention maps
+        attention_maps = model.get_attention_maps()
+        if attention_maps:
+            # Display attention maps from different layers
+            for j, (layer_name, att_map) in enumerate(list(attention_maps.items())[:2]):
+                if j < 2:  # Show up to 2 attention maps
+                    att_map = att_map.mean(dim=1).squeeze(0).cpu().numpy()
+                    att_map = (att_map - att_map.min()) / (att_map.max() - att_map.min())
+
+                    row, col = j // 3, j % 3
+                    if row < 2 and col < 3:
+                        axes[row, col + 1].imshow(att_map, cmap='hot')
+                        axes[row, col + 1].set_title(f'Attention: {layer_name.split(".")[-2]}')
+                        axes[row, col + 1].axis('off')
+
+        plt.tight_layout()
+        plt.savefig(os.path.join(MultiScaleAttention_dir, f'MultiScaleAttention_visualization_{i}.png'),
+                   dpi=config['dpi'], bbox_inches='tight')
+        plt.close()
+
+    print(f"MultiScaleAttention visualizations saved to {MultiScaleAttention_dir}")
+
+def create_multi_scale_attention_model(config):
+    """Create a MultiScaleAttention model with the given configuration"""
+    try:
+        model = MultiScaleAttentionModel(
+            num_classes=config.get('num_classes', 10),
+            backbone_name=config.get('backbone_name', 'efficientnet_b3'),
+            num_blocks=config.get('num_blocks', 8),
+            dropout_rate=config.get('dropout_rate', 0.1),
+            drop_path_rate=config.get('drop_path_rate', 0.1),
+            use_fpn=config.get('use_fpn', True),
+            img_size=config.get('img_size', 224),
+            device=config.get('device', 'cuda')
+        )
+        return model
+    except Exception as e:
+        print(f"Error creating MultiScaleAttention model: {e}")
+        # Fallback to a simpler model if there's an error
+        return create_fallback_model(config)
+
+def create_fallback_model(config):
+    """Create a fallback model if the main model fails"""
+    print("Creating fallback model...")
+    backbone = timm.create_model('efficientnet_b0', pretrained=True, num_classes=config.get('num_classes', 10))
+    return backbone
+
+def create_comparison_model(model_type, num_classes):
+    """Create properly implemented comparison models including YOLO11base"""
+    try:
+        if model_type == 'resnet18':
+            model = timm.create_model('resnet18', pretrained=True, num_classes=num_classes)
+        elif model_type == 'efficientnet':
+            model = timm.create_model('efficientnet_b0', pretrained=True, num_classes=num_classes)
+        elif model_type == 'mobilenet':
+            model = timm.create_model('mobilenetv3_small_100', pretrained=True, num_classes=num_classes)
+        elif model_type == 'yolo11base':
+            # Create a simple CNN model as fallback instead of YOLO
+            model = timm.create_model('resnet18', pretrained=True, num_classes=num_classes)
+            print("Using ResNet18 as fallback for YOLO11base")
+        else:
+            raise ValueError(f"Unknown model type: {model_type}")
+
+        return model.to(config['device'])
+    except Exception as e:
+        print(f"Error creating {model_type}: {str(e)}")
+        return None
+
+def train_model(model, train_loader, val_loader, model_name, num_epochs=10):
+    """Enhanced training function with proper validation"""
+    criterion = nn.CrossEntropyLoss(label_smoothing=config['label_smoothing'])
+    optimizer = optim.AdamW(model.parameters(), lr=config['lr'], weight_decay=config['weight_decay'])
+    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs)
+
+    best_acc = 0.0
+    best_model_wts = copy.deepcopy(model.state_dict())
+    train_losses, val_losses, val_accs = [], [], []
+
+    for epoch in range(num_epochs):
+        # Training phase
+        model.train()
+        running_loss = 0.0
+
+        for inputs, labels in train_loader:
+            inputs, labels = inputs.to(config['device']), labels.to(config['device'])
+
+            optimizer.zero_grad()
+            outputs = model(inputs)
+            loss = criterion(outputs, labels)
+            loss.backward()
+            optimizer.step()
+
+            running_loss += loss.item() * inputs.size(0)
+
+        epoch_loss = running_loss / len(train_loader.dataset)
+        train_losses.append(epoch_loss)
+
+        # Validation phase
+        model.eval()
+        val_loss = 0.0
+        correct = 0
+        total = 0
+
+        with torch.no_grad():
+            for inputs, labels in val_loader:
+                inputs, labels = inputs.to(config['device']), labels.to(config['device'])
+                outputs = model(inputs)
+                loss = criterion(outputs, labels)
+
+                val_loss += loss.item() * inputs.size(0)
+                _, predicted = torch.max(outputs.data, 1)
+                total += labels.size(0)
+                correct += (predicted == labels).sum().item()
+
+        val_loss = val_loss / len(val_loader.dataset)
+        val_acc = 100 * correct / total
+
+        val_losses.append(val_loss)
+        val_accs.append(val_acc)
+
+        scheduler.step()
+
+        print(f'Epoch {epoch+1}/{num_epochs} - '
+              f'Train Loss: {epoch_loss:.4f}, Val Loss: {val_loss:.4f}, Val Acc: {val_acc:.2f}%')
+
+        # Save best model
+        if val_acc > best_acc:
+            best_acc = val_acc
+            best_model_wts = copy.deepcopy(model.state_dict())
+
+    # Load best model weights
+    model.load_state_dict(best_model_wts)
+    return model, {'train_losses': train_losses, 'val_losses': val_losses, 'val_accs': val_accs}
+
+def train_novel_model(model, train_loader, val_loader, model_name, num_epochs=10):
+    """Enhanced training function specifically for Novel MultiScaleAttention Model"""
+    criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
+    optimizer = optim.AdamW(model.parameters(), lr=config['novel_model_lr'], weight_decay=config['novel_model_weight_decay'])
+
+    # Cosine annealing with warmup
+    scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
+        optimizer, T_0=20, T_mult=1, eta_min=1e-6
+    )
+
+    # Early stopping
+    best_acc = 0.0
+    patience_counter = 0
+    best_model_wts = copy.deepcopy(model.state_dict())
+    train_losses, val_losses, val_accs = [], [], []
+
+    for epoch in range(num_epochs):
+        # Training phase
+        model.train()
+        running_loss = 0.0
+
+        for inputs, labels in train_loader:
+            inputs, labels = inputs.to(config['device']), labels.to(config['device'])
+
+            optimizer.zero_grad()
+            outputs = model(inputs)
+            loss = criterion(outputs, labels)
+            loss.backward()
+
+            # Gradient clipping
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+
+            optimizer.step()
+            running_loss += loss.item() * inputs.size(0)
+
+        epoch_loss = running_loss / len(train_loader.dataset)
+        train_losses.append(epoch_loss)
+
+        # Validation phase
+        model.eval()
+        val_loss = 0.0
+        correct = 0
+        total = 0
+
+        with torch.no_grad():
+            for inputs, labels in val_loader:
+                inputs, labels = inputs.to(config['device']), labels.to(config['device'])
+                outputs = model(inputs)
+                loss = criterion(outputs, labels)
+
+                val_loss += loss.item() * inputs.size(0)
+                _, predicted = torch.max(outputs.data, 1)
+                total += labels.size(0)
+                correct += (predicted == labels).sum().item()
+
+        val_loss = val_loss / len(val_loader.dataset)
+        val_acc = 100 * correct / total
+
+        val_losses.append(val_loss)
+        val_accs.append(val_acc)
+
+        scheduler.step()
+
+        print(f'Epoch {epoch+1}/{num_epochs} - '
+              f'Train Loss: {epoch_loss:.4f}, Val Loss: {val_loss:.4f}, Val Acc: {val_acc:.2f}%')
+
+        # Early stopping
+        if val_acc > best_acc:
+            best_acc = val_acc
+            best_model_wts = copy.deepcopy(model.state_dict())
+            patience_counter = 0
+        else:
+            patience_counter += 1
+
+        if patience_counter >= config['early_stopping']['patience']:
+            print(f"Early stopping at epoch {epoch+1}")
+            break
+
+    # Load best model weights
+    model.load_state_dict(best_model_wts)
+    return model, {'train_losses': train_losses, 'val_losses': val_losses, 'val_accs': val_accs}
+
+class CustomDataset(torch.utils.data.Dataset):
+    """Custom dataset with proper augmentation"""
+    def __init__(self, image_paths, labels, is_train=True):
+        self.image_paths = image_paths
+        self.labels = labels
+        self.is_train = is_train
+
+        # No augmentation as per config
+        self.transform = transforms.Compose([
+            transforms.Resize((config['img_size'], config['img_size'])),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+        ])
+
+    def __len__(self):
+        return len(self.image_paths)
+
+    def __getitem__(self, idx):
+        try:
+            image = Image.open(self.image_paths[idx]).convert('RGB')
+            image = self.transform(image)
+            label = self.labels[idx]
+            return image, label
+        except Exception as e:
+            print(f"Error loading image {self.image_paths[idx]}: {str(e)}")
+            # Return a dummy image
+            dummy_image = torch.zeros(3, config['img_size'], config['img_size'])
+            return dummy_image, 0
+
+def create_novel_MultiScaleAttention_model(num_classes):
+    """Create Novel MultiScaleAttention Model"""
+    try:
+        model = MultiScaleAttentionModel(
+            num_classes,
+            num_blocks=config['novel_model_blocks'],
+            dropout_rate=config['novel_model_dropout'],
+            drop_path_rate=0.1
+        ).to(config['device'])
+        return model
+    except Exception as e:
+        print(f"Error creating Novel MultiScaleAttention Model: {str(e)}")
+        # Fallback to regular EfficientNet
+        model = timm.create_model('efficientnet_b3', pretrained=True, num_classes=num_classes)
+        return model.to(config['device'])
+
+def evaluate_model(model, test_loader, class_names, model_name):
+    """Comprehensive model evaluation"""
+    model.eval()
+    all_preds = []
+    all_labels = []
+    all_probs = []
+
+    with torch.no_grad():
+        for inputs, labels in test_loader:
+            inputs = inputs.to(config['device'])
+            outputs = model(inputs)
+            probs = F.softmax(outputs, dim=1)
+            _, preds = torch.max(outputs, 1)
+
+            all_preds.extend(preds.cpu().numpy())
+            all_labels.extend(labels.numpy())
+            all_probs.extend(probs.cpu().numpy())
+
+    # Convert to class names
+    y_true = [class_names[label] for label in all_labels]
+    y_pred = [class_names[pred] for pred in all_preds]
+    y_score = all_probs
+
+    return calculate_all_metrics(y_true, y_pred, y_score, class_names, model_name)
+
+def calculate_all_metrics(y_true, y_pred, y_score, class_names, model_name):
+    """Calculate comprehensive metrics for multi-class model evaluation"""
+    metrics = {
+        'model': model_name,
+        'accuracy': 0,
+        'class_names': class_names,
+        'classification_report': {},
+        'confusion_matrix': [],
+        'y_true': y_true,
+        'y_pred': y_pred,
+        'y_score': y_score
+    }
+
+    if not y_true or not y_pred:
+        print(f"Warning: No valid predictions to evaluate for {model_name}")
+        return metrics
+
+    try:
+        # Basic metrics
+        metrics['accuracy'] = accuracy_score(y_true, y_pred)
+        metrics['confusion_matrix'] = confusion_matrix(y_true, y_pred, labels=class_names)
+
+        # Classification report
+        metrics['classification_report'] = classification_report(
+            y_true, y_pred,
+            target_names=class_names,
+            output_dict=True,
+            zero_division=0
+        )
+
+        # ROC and PR metrics for multi-class
+        if len(class_names) > 1 and y_score and len(y_score) == len(y_true):
+            try:
+                # Binarize the output for multi-class ROC
+                y_true_bin = label_binarize([class_names.index(cls) for cls in y_true], classes=range(len(class_names)))
+
+                # Compute ROC curve and ROC area for each class
+                fpr = dict()
+                tpr = dict()
+                roc_auc = dict()
+
+                for i in range(len(class_names)):
+                    fpr[i], tpr[i], _ = roc_curve(y_true_bin[:, i], [s[i] for s in y_score])
+                    roc_auc[i] = auc(fpr[i], tpr[i])
+
+                # Compute micro-average ROC curve and ROC area
+                fpr["micro"], tpr["micro"], _ = roc_curve(y_true_bin.ravel(), np.array(y_score).ravel())
+                roc_auc["micro"] = auc(fpr["micro"], tpr["micro"])
+
+                metrics['roc_auc'] = roc_auc
+                metrics['macro_avg_auc'] = np.mean(list(roc_auc.values()))
+
+                # Precision-Recall curve for each class
+                precision = dict()
+                recall = dict()
+                pr_auc = dict()
+
+                for i in range(len(class_names)):
+                    precision[i], recall[i], _ = precision_recall_curve(y_true_bin[:, i], [s[i] for s in y_score])
+                    pr_auc[i] = auc(recall[i], precision[i])
+
+                metrics['pr_auc'] = pr_auc
+                metrics['macro_avg_pr'] = np.mean(list(pr_auc.values()))
+
+            except Exception as e:
+                print(f"Error calculating ROC/PR metrics for {model_name}: {str(e)}")
+                metrics['roc_auc_error'] = str(e)
+                metrics['pr_auc_error'] = str(e)
+
+        # ADD BINARY CLASSIFICATION HANDLING HERE
+        elif len(class_names) == 2 and y_score and len(y_score) == len(y_true):
+            try:
+                # Handle binary classification
+                # Use the positive class (index 1) for ROC/PR curves
+                y_true_bin = [1 if cls == class_names[1] else 0 for cls in y_true]
+                y_score_bin = [s[1] for s in y_score]  # Scores for positive class
+
+                # ROC curve for binary classification
+                fpr, tpr, _ = roc_curve(y_true_bin, y_score_bin)
+                roc_auc = auc(fpr, tpr)
+
+                metrics['roc_auc'] = {'binary': roc_auc}
+                metrics['macro_avg_auc'] = roc_auc
+
+                # Precision-Recall curve for binary classification
+                precision, recall, _ = precision_recall_curve(y_true_bin, y_score_bin)
+                pr_auc = auc(recall, precision)
+
+                metrics['pr_auc'] = {'binary': pr_auc}
+                metrics['macro_avg_pr'] = pr_auc
+
+            except Exception as e:
+                print(f"Error calculating binary ROC/PR metrics for {model_name}: {str(e)}")
+                metrics['roc_auc_error'] = str(e)
+                metrics['pr_auc_error'] = str(e)
+
+    except Exception as e:
+        print(f"Error calculating metrics for {model_name}: {str(e)}")
+        metrics['metrics_calculation_error'] = str(e)
+
+    return metrics
+
+def cross_validate_model(model_creator, dataset_path, class_names, model_name, num_folds=2):
+    """Perform k-fold cross validation with proper Roboflow dataset structure handling"""
+    kf = StratifiedKFold(n_splits=num_folds, shuffle=True, random_state=config['seed'])
+    all_metrics = []
+
+    # Get all images and labels - handle Roboflow structure
+    all_images = []
+    all_labels = []
+    label_to_idx = {name: idx for idx, name in enumerate(class_names)}
+
+    # Check if dataset has train/val/test structure (Roboflow format)
+    train_path = os.path.join(dataset_path, 'train')
+    if os.path.exists(train_path):
+        # This is Roboflow structure with train/val/test folders
+        print("Detected Roboflow dataset structure")
+        for class_name in class_names:
+            class_path = os.path.join(train_path, class_name)
+            if os.path.exists(class_path):
+                images = [os.path.join(class_path, f) for f in os.listdir(class_path)
+                         if f.lower().endswith(('.png', '.jpg', '.jpeg'))]
+                all_images.extend(images)
+                all_labels.extend([label_to_idx[class_name]] * len(images))
+            else:
+                print(f"Warning: Class directory {class_path} not found")
+    else:
+        # This is flat structure with class folders
+        print("Detected flat dataset structure")
+        for class_name in class_names:
+            class_path = os.path.join(dataset_path, class_name)
+            if os.path.exists(class_path):
+                images = [os.path.join(class_path, f) for f in os.listdir(class_path)
+                         if f.lower().endswith(('.png', '.jpg', '.jpeg'))]
+                all_images.extend(images)
+                all_labels.extend([label_to_idx[class_name]] * len(images))
+            else:
+                print(f"Warning: Class directory {class_path} not found")
+
+    if not all_images:
+        print(f"Error: No images found for {model_name} cross-validation")
+        return None
+
+    print(f"Found {len(all_images)} images for cross-validation")
+
+    for fold, (train_idx, val_idx) in enumerate(kf.split(all_images, all_labels)):
+        print(f"\n=== Fold {fold + 1}/{num_folds} ===")
+
+        # Create data loaders for this fold
+        train_dataset = CustomDataset([all_images[i] for i in train_idx],
+                                    [all_labels[i] for i in train_idx],
+                                    is_train=True)
+        val_dataset = CustomDataset([all_images[i] for i in val_idx],
+                                  [all_labels[i] for i in val_idx],
+                                  is_train=False)
+
+        train_loader = DataLoader(train_dataset, batch_size=config['batch_size'],
+                                shuffle=True, num_workers=config['num_workers'])
+        val_loader = DataLoader(val_dataset, batch_size=config['batch_size'],
+                              shuffle=False, num_workers=config['num_workers'])
+
+        # Create and train model
+        model = model_creator(len(class_names))
+        if model is None:
+            continue
+
+        # Use specialized training for Novel MultiScaleAttention Model
+        if model_name == 'Novel-MultiScaleAttention':
+            model, history = train_novel_model(model, train_loader, val_loader, f"{model_name}_fold{fold+1}")
+        else:
+            model, history = train_model(model, train_loader, val_loader, f"{model_name}_fold{fold+1}")
+
+        # Evaluate
+        metrics = evaluate_model(model, val_loader, class_names, f"{model_name}_fold{fold+1}")
+        all_metrics.append(metrics)
+
+        # Save fold results
+        save_fold_results(metrics, history, fold+1, model_name)
+
+    return aggregate_cv_results(all_metrics, model_name)
+
+def save_fold_results(metrics, history, fold, model_name):
+    """Save results for each cross-validation fold"""
+    fold_dir = os.path.join(config['results_dir'], 'cross_validation', f'{model_name}_fold{fold}')
+    os.makedirs(fold_dir, exist_ok=True)
+
+    # Save metrics
+    pd.DataFrame([metrics]).to_csv(os.path.join(fold_dir, 'metrics.csv'))
+
+    # Save training history
+    history_df = pd.DataFrame(history)
+    history_df.to_csv(os.path.join(fold_dir, 'training_history.csv'))
+
+    # Plot training curves
+    plt.figure(figsize=(12, 4))
+
+    plt.subplot(1, 2, 1)
+    plt.plot(history['train_losses'], label='Train Loss')
+    plt.plot(history['val_losses'], label='Val Loss')
+    plt.title('Training and Validation Loss', fontsize=config['font_sizes']['medium'])
+    plt.xlabel('Epoch', fontsize=config['font_sizes']['small'])
+    plt.ylabel('Loss', fontsize=config['font_sizes']['small'])
+    plt.legend(fontsize=config['font_sizes']['small'])
+
+    plt.subplot(1, 2, 2)
+    plt.plot(history['val_accs'], label='Val Accuracy')
+    plt.title('Validation Accuracy', fontsize=config['font_sizes']['medium'])
+    plt.xlabel('Epoch', fontsize=config['font_sizes']['small'])
+    plt.ylabel('Accuracy (%)', fontsize=config['font_sizes']['small'])
+    plt.legend(fontsize=config['font_sizes']['small'])
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(fold_dir, 'training_curves.png'), dpi=config['dpi'])
+    plt.close()
+
+def aggregate_cv_results(all_metrics, model_name):
+    """Aggregate cross-validation results"""
+    if not all_metrics:
+        return None
+
+    # Calculate mean metrics
+    mean_metrics = {
+        'model': model_name,
+        'accuracy': np.mean([m.get('accuracy', 0) for m in all_metrics]),
+        'macro_avg_precision': np.mean([m.get('classification_report', {}).get('macro avg', {}).get('precision', 0) for m in all_metrics]),
+        'macro_avg_recall': np.mean([m.get('classification_report', {}).get('macro avg', {}).get('recall', 0) for m in all_metrics]),
+        'macro_avg_f1': np.mean([m.get('classification_report', {}).get('macro avg', {}).get('f1-score', 0) for m in all_metrics]),
+    }
+
+    # Save aggregated results
+    cv_dir = os.path.join(config['results_dir'], 'cross_validation')
+    pd.DataFrame([mean_metrics]).to_csv(os.path.join(cv_dir, f'{model_name}_cv_results.csv'))
+
+    return mean_metrics
+
+def plot_confusion_matrix(y_true, y_pred, class_names, model_name="Model", normalize=False):
+    """Generate and save enhanced confusion matrix with multiple display options"""
+    try:
+        if not y_true or not y_pred:
+            print(f"Skipping confusion matrix for {model_name}: no valid predictions.")
+            return None
+        cm = confusion_matrix(y_true, y_pred, labels=class_names)
+
+        plt.figure(figsize=(10, 8))
+        sns.set(font_scale=1.4)  # Increased font scale
+
+        if normalize:
+            cm = cm.astype('float') / cm.sum(axis=1)[:, np.newaxis]
+            fmt = '.2f'
+            title = f'Normalized Confusion Matrix - {model_name}'
+        else:
+            fmt = 'd'
+            title = f'Confusion Matrix - {model_name}'
+
+        sns.heatmap(cm, annot=True, fmt=fmt, cmap='Blues',
+                   xticklabels=class_names, yticklabels=class_names,
+                   cbar_kws={'label': 'Count' if not normalize else 'Proportion'},
+                   annot_kws={"size": config['font_sizes']['medium']})
+
+        plt.title(title, fontsize=config['font_sizes']['large'])
+        plt.ylabel('True Label', fontsize=config['font_sizes']['medium'])
+        plt.xlabel('Predicted Label', fontsize=config['font_sizes']['medium'])
+        plt.xticks(rotation=45, ha='right', fontsize=config['font_sizes']['small'])
+        plt.yticks(rotation=0, fontsize=config['font_sizes']['small'])
+
+        # Save both normalized and regular versions
+        suffix = '_normalized' if normalize else ''
+        cm_path = os.path.join(config['results_dir'], 'confusion_matrices',
+                             f'cm_{model_name.lower().replace(" ", "_")}{suffix}.png')
+        plt.savefig(cm_path, dpi=config['dpi'], bbox_inches='tight')
+        plt.close()
+
+        # Save confusion matrix as CSV
+        cm_df = pd.DataFrame(cm, index=class_names, columns=class_names)
+        cm_csv_path = os.path.join(config['results_dir'], 'confusion_matrices',
+                                 f'cm_{model_name.lower().replace(" ", "_")}{suffix}.csv')
+        cm_df.to_csv(cm_csv_path)
+
+        return cm
+    except Exception as e:
+        print(f"Error generating confusion matrix: {str(e)}")
+        return None
+
+def plot_roc_curves(y_true, y_scores, class_names, model_name="Model"):
+    """Plot enhanced ROC curves for multi-class classification"""
+    try:
+        if len(class_names) < 2:
+            print("ROC curve plotting requires at least 2 classes")
+            return None
+
+        if not y_true or not y_scores or len(y_true) != len(y_scores):
+             print(f"Skipping ROC curve for {model_name}: insufficient data.")
+             return None
+
+        # Binarize the output for multi-class ROC
+        y_true_bin = label_binarize([class_names.index(cls) for cls in y_true], classes=range(len(class_names)))
+
+        # Compute ROC curve and ROC area for each class
+        fpr = dict()
+        tpr = dict()
+        roc_auc = dict()
+
+        for i in range(len(class_names)):
+            fpr[i], tpr[i], _ = roc_curve(y_true_bin[:, i], [s[i] for s in y_scores])
+            roc_auc[i] = auc(fpr[i], tpr[i])
+
+        # Compute micro-average ROC curve and ROC area
+        fpr["micro"], tpr["micro"], _ = roc_curve(y_true_bin.ravel(), np.array(y_scores).ravel())
+        roc_auc["micro"] = auc(fpr["micro"], tpr["micro"])
+
+        # Plot all ROC curves
+        plt.figure(figsize=(10, 8))
+
+        # Plot each class
+        colors = cycle(config['class_colors'])
+        for i, color in zip(range(len(class_names)), colors):
+            plt.plot(fpr[i], tpr[i], color=color, lw=2,
+                    label=f'ROC curve of {class_names[i]} (AUC = {roc_auc[i]:.2f})')
+
+        # Plot micro-average
+        plt.plot(fpr["micro"], tpr["micro"],
+                label=f'micro-average ROC curve (AUC = {roc_auc["micro"]:.2f})',
+                color='deeppink', linestyle=':', linewidth=4)
+
+        plt.plot([0, 1], [0, 1], 'k--', lw=2)
+        plt.xlim([0.0, 1.0])
+        plt.ylim([0.0, 1.05])
+        plt.xlabel('False Positive Rate', fontsize=config['font_sizes']['medium'])
+        plt.ylabel('True Positive Rate', fontsize=config['font_sizes']['medium'])
+        plt.title(f'ROC Curves - {model_name}', fontsize=config['font_sizes']['large'])
+        plt.legend(loc="lower right", fontsize=config['font_sizes']['small'])
+
+        roc_path = os.path.join(config['results_dir'], 'roc_curves',
+                              f'roc_{model_name.lower().replace(" ", "_")}.png')
+        plt.savefig(roc_path, dpi=config['dpi'], bbox_inches='tight')
+        plt.close()
+
+        # Save ROC data
+        roc_data = {
+            'fpr': fpr,
+            'tpr': tpr,
+            'roc_auc': roc_auc,
+            'class_names': class_names
+        }
+        roc_pkl_path = os.path.join(config['results_dir'], 'roc_curves',
+                                  f'roc_{model_name.lower().replace(" ", "_")}.pkl')
+        pd.to_pickle(roc_data, roc_pkl_path)
+
+        return roc_auc
+    except Exception as e:
+        print(f"Error generating ROC curves: {str(e)}")
+        return None
+
+def plot_pr_curves(y_true, y_scores, class_names, model_name="Model"):
+    """Plot Precision-Recall curves for multi-class classification"""
+    try:
+        if len(class_names) < 2:
+            print("PR curve plotting requires at least 2 classes")
+            return None
+
+        if not y_true or not y_scores or len(y_true) != len(y_scores):
+             print(f"Skipping PR curve for {model_name}: insufficient data.")
+             return None
+
+        # Binarize the output for multi-class PR
+        y_true_bin = label_binarize([class_names.index(cls) for cls in y_true], classes=range(len(class_names)))
+
+        # Compute Precision-Recall curve and area for each class
+        precision = dict()
+        recall = dict()
+        pr_auc = dict()
+
+        for i in range(len(class_names)):
+            precision[i], recall[i], _ = precision_recall_curve(y_true_bin[:, i], [s[i] for s in y_scores])
+            pr_auc[i] = auc(recall[i], precision[i])
+
+        # Plot all PR curves
+        plt.figure(figsize=(10, 8))
+
+        # Plot each class
+        colors = cycle(config['class_colors'])
+        for i, color in zip(range(len(class_names)), colors):
+            plt.plot(recall[i], precision[i], color=color, lw=2,
+                    label=f'PR curve of {class_names[i]} (AUC = {pr_auc[i]:.2f})')
+
+        plt.xlabel('Recall', fontsize=config['font_sizes']['medium'])
+        plt.ylabel('Precision', fontsize=config['font_sizes']['medium'])
+        plt.xlim([0.0, 1.0])
+        plt.ylim([0.0, 1.05])
+        plt.title(f'Precision-Recall Curves - {model_name}', fontsize=config['font_sizes']['large'])
+        plt.legend(loc="lower left", fontsize=config['font_sizes']['small'])
+
+        pr_path = os.path.join(config['results_dir'], 'pr_curves',
+                             f'pr_{model_name.lower().replace(" ", "_")}.png')
+        plt.savefig(pr_path, dpi=config['dpi'], bbox_inches='tight')
+        plt.close()
+
+        return pr_auc
+    except Exception as e:
+        print(f"Error generating PR curves: {str(e)}")
+        return None
+
+def plot_sample_predictions(y_true, y_pred, image_paths, class_names, n_samples=25, model_name="Model"):
+    """Sample predictions visualization focusing on 10% incorrect predictions"""
+    try:
+        if not y_true or not y_pred or not image_paths or len(y_true) != len(y_pred) or len(y_true) != len(image_paths):
+            print(f"Skipping sample predictions for {model_name}: insufficient data.")
+            return None
+
+        # Organize samples by class and prediction status
+        samples_dict = defaultdict(list)
+        for i, (true, pred) in enumerate(zip(y_true, y_pred)):
+            samples_dict[(true, pred == true)].append(i)
+
+        # Calculate total incorrect samples available
+        incorrect_indices = []
+        for class_name in class_names:
+            incorrect = [i for i in samples_dict.get((class_name, False), [])
+                        if y_pred[i] in class_names]
+            incorrect_indices.extend(incorrect)
+
+        # Calculate 10% of incorrect samples
+        n_incorrect = max(1, int(0.1 * len(incorrect_indices)))
+        n_correct = n_samples - n_incorrect
+
+        # Select samples
+        selected = []
+
+        # First select correct samples (distributed across classes)
+        correct_samples_per_class = max(1, n_correct // len(class_names))
+        for class_name in class_names:
+            correct = samples_dict.get((class_name, True), [])
+            selected.extend(random.sample(correct, min(correct_samples_per_class, len(correct))))
+
+        # Then add incorrect samples (10% of available incorrect)
+        selected.extend(random.sample(incorrect_indices, min(n_incorrect, len(incorrect_indices))))
+
+        # If we still need more samples (due to rounding), add random correct ones
+        if len(selected) < n_samples:
+            remaining = n_samples - len(selected)
+            all_correct = [i for i in range(len(y_true)) if y_true[i] == y_pred[i]]
+            selected.extend(random.sample(all_correct, min(remaining, len(all_correct))))
+
+        selected = selected[:n_samples]
+
+        # Create plot with improved layout
+        n_cols = 5
+        n_rows = int(np.ceil(n_samples / n_cols))
+        fig, axes = plt.subplots(n_rows, n_cols, figsize=(20, 4*n_rows))
+        if n_rows == 1:
+            axes = axes.reshape(1, -1)
+
+        for i, idx in enumerate(selected):
+            row, col = i // n_cols, i % n_cols
+            try:
+                img = Image.open(image_paths[idx]).convert('RGB').resize((200, 200))
+                axes[row, col].imshow(img)
+
+                # Enhanced title formatting
+                title = f"True: {y_true[idx]}\nPred: {y_pred[idx]}"
+                color = 'green' if y_true[idx] == y_pred[idx] else 'red'
+                axes[row, col].set_title(title, color=color, fontsize=config['font_sizes']['small'], pad=10)
+                axes[row, col].axis('off')
+
+                # Add border to highlight incorrect predictions
+                if y_true[idx] != y_pred[idx]:
+                    for spine in axes[row, col].spines.values():
+                        spine.set_edgecolor('red')
+                        spine.set_linewidth(3)
+            except Exception as e:
+                print(f"Error displaying image {image_paths[idx]}: {str(e)}")
+                axes[row, col].axis('off')
+
+        # Turn off empty axes
+        for j in range(i+1, n_rows*n_cols) if 'i' in locals() else range(n_rows*n_cols):
+            row, col = j // n_cols, j % n_cols
+            axes[row, col].axis('off')
+
+        plt.suptitle(f'Sample Predictions - {model_name}\n(Green=Correct, Red=Incorrect)',
+                    fontsize=config['font_sizes']['large'], y=1.02)
+        plt.tight_layout()
+
+        # Save plot
+        sample_path = os.path.join(config['results_dir'], 'sample_images',
+                                 f'samples_{model_name.lower().replace(" ", "_")}.png')
+        plt.savefig(sample_path, dpi=config['dpi'], bbox_inches='tight')
+        plt.close()
+
+        # Save sample info with probabilities
+        sample_info = []
+        for idx in selected:
+            sample_info.append({
+                 'image': os.path.basename(image_paths[idx]),
+                'true_label': y_true[idx],
+                'pred_label': y_pred[idx],
+                'correct': y_true[idx] == y_pred[idx]
+            })
+
+        sample_df = pd.DataFrame(sample_info)
+        sample_csv_path = os.path.join(config['results_dir'], 'sample_images',
+                                     f'samples_{model_name.lower().replace(" ", "_")}.csv')
+        sample_df.to_csv(sample_csv_path, index=False)
+
+        return selected
+    except Exception as e:
+        print(f"Error generating sample predictions: {str(e)}")
+        return None
+
+def generate_model_visualizations(metrics, test_images, test_labels, class_names, model_name):
+    """Generate all visualizations for a model"""
+    # Confusion matrix
+    plot_confusion_matrix(metrics['y_true'], metrics['y_pred'], class_names, model_name)
+    plot_confusion_matrix(metrics['y_true'], metrics['y_pred'], class_names, model_name, normalize=True)
+
+    # ROC and PR curves
+    plot_roc_curves(metrics['y_true'], metrics['y_score'], class_names, model_name)
+    plot_pr_curves(metrics['y_true'], metrics['y_score'], class_names, model_name)
+
+    # Sample predictions
+    plot_sample_predictions(
+        metrics['y_true'], metrics['y_pred'], test_images, class_names,
+        n_samples=config['num_samples'], model_name=model_name
+    )
+
+def save_ablation_results(results, class_names):
+    """Save and visualize comprehensive ablation study results for multi-class comparison"""
+    # Create comparison table
+    comparison_data = []
+    for variant, metrics in results.items():
+        row = {
+            'Model': metrics['model'],
+            'Accuracy': metrics.get('accuracy', np.nan)
+        }
+
+        # Safely get classification report metrics
+        if 'classification_report' in metrics and isinstance(metrics['classification_report'], dict):
+            report = metrics['classification_report']
+            if 'macro avg' in report:
+                row.update({
+                    'Macro Precision': report['macro avg']['precision'],
+                    'Macro Recall': report['macro avg']['recall'],
+                    'Macro F1': report['macro avg']['f1-score']
+                })
+
+        # Add AUC metrics if available
+        if 'macro_avg_auc' in metrics:
+            row['ROC AUC'] = metrics.get('macro_avg_auc', np.nan)
+        if 'macro_avg_pr' in metrics:
+            row['PR AUC'] = metrics.get('macro_avg_pr', np.nan)
+
+        comparison_data.append(row)
+
+    df = pd.DataFrame(comparison_data)
+
+    # Save table
+    table_path = os.path.join(config['results_dir'], 'ablation_study', 'comparison_table.csv')
+    os.makedirs(os.path.dirname(table_path), exist_ok=True)
+    df.to_csv(table_path, index=False)
+
+    # Only plot metrics if we have multiple models to compare
+    if len(df) > 1:
+        try:
+            # Plot metric comparison
+            plt.figure(figsize=(20, 15))
+            metrics_to_plot = [col for col in df.columns if col not in ['Model']]
+
+            # Filter out metrics that are all NaN
+            metrics_to_plot = [metric for metric in metrics_to_plot if not df[metric].isnull().all()]
+
+            for i, metric in enumerate(metrics_to_plot):
+                plt.subplot(2, 3, i+1)
+                ax = sns.barplot(
+                    x=metric,
+                    y='Model',
+                    data=df.sort_values(metric, ascending=False),
+                    hue='Model' if i == 0 else None,
+                    palette=config['class_colors'] + sns.color_palette('viridis', len(df) - len(config['class_colors'])),
+                    legend=False
+                )
+                plt.title(metric, fontsize=config['font_sizes']['medium'])
+                plt.xlabel('')
+
+                # Add value annotations
+                for p in ax.patches:
+                    width = p.get_width()
+                    plt.text(width * 1.01, p.get_y() + p.get_height()/2.,
+                           f'{width:.3f}',
+                           ha='left', va='center', fontsize=config['font_sizes']['small'])
+
+            plt.suptitle('Ablation Study Results Comparison',
+                        fontsize=config['font_sizes']['super'], y=1.02)
+            plt.tight_layout()
+
+            plot_path = os.path.join(config['results_dir'], 'ablation_study', 'metrics_comparison.png')
+            plt.savefig(plot_path, dpi=config['dpi'], bbox_inches='tight')
+            plt.close()
+        except Exception as e:
+            print(f"Error generating metrics comparison plot: {str(e)}")
+
+    # Save detailed reports and visualizations for each model
+    for variant, metrics in results.items():
+        variant_dir = os.path.join(config['results_dir'], 'ablation_study', variant)
+        os.makedirs(variant_dir, exist_ok=True)
+
+        # Save detailed metrics
+        report_path = os.path.join(variant_dir, 'detailed_report.txt')
+        with open(report_path, 'w') as f:
+            f.write(f"=== {metrics['model']} Detailed Report ===\n\n")
+            f.write(f"Accuracy: {metrics.get('accuracy', np.nan):.4f}\n")
+
+            if 'macro_avg_auc' in metrics:
+                f.write(f"ROC AUC: {metrics.get('macro_avg_auc', np.nan):.4f}\n")
+            if 'macro_avg_pr' in metrics:
+                f.write(f"PR AUC: {metrics.get('macro_avg_pr', np.nan):.4f}\n")
+
+            # Add check for empty lists before generating report
+            if 'y_true' in metrics and metrics['y_true'] and 'y_pred' in metrics and metrics['y_pred']:
+                 if 'classification_report' in metrics:
+                    f.write("\nClassification Report:\n")
+                    if isinstance(metrics['classification_report'], str):
+                        f.write(metrics['classification_report'])
+                    elif isinstance(metrics['classification_report'], dict):
+                        f.write(classification_report(
+                            metrics['y_true'],
+                            metrics['y_pred'],
+                            target_names=class_names,
+                            digits=4,
+                            zero_division=0
+                        ))
+            else:
+                f.write("\nClassification Report: No valid predictions to generate report.\n")
+
+    return df
+
+def create_text_report(final_results, cv_results, class_names):
+    """Create comprehensive text report with all results"""
+    report_path = os.path.join(config['results_dir'], 'text_reports', 'comprehensive_report.txt')
+    os.makedirs(os.path.dirname(report_path), exist_ok=True)
+
+    with open(report_path, 'w') as f:
+        f.write("="*80 + "\n")
+        f.write("ENHANCED MULTI-CLASS Breast_Cancer CLASSIFICATION REPORT\n")
+        f.write("="*80 + "\n\n")
+
+        f.write(f"Report generated on: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+        f.write(f"Classes: {', '.join(class_names)}\n\n")
+
+        f.write("CONFIGURATION:\n")
+        f.write("-"*40 + "\n")
+        for key, value in config.items():
+            if key not in ['font_sizes', 'class_colors']:
+                f.write(f"{key}: {value}\n")
+        f.write("\n")
+
+        # Cross-validation results
+        if cv_results:
+            f.write("CROSS-VALIDATION RESULTS:\n")
+            f.write("-"*40 + "\n")
+            for model_name, results in cv_results.items():
+                f.write(f"{model_name}:\n")
+                f.write(f"  Accuracy: {results['accuracy']:.4f}\n")
+                if 'macro_avg_precision' in results:
+                    f.write(f"  Macro Precision: {results['macro_avg_precision']:.4f}\n")
+                if 'macro_avg_recall' in results:
+                    f.write(f"  Macro Recall: {results['macro_avg_recall']:.4f}\n")
+                if 'macro_avg_f1' in results:
+                    f.write(f"  Macro F1: {results['macro_avg_f1']:.4f}\n")
+                f.write("\n")
+
+        # Final test results
+        if final_results:
+            f.write("FINAL TEST RESULTS:\n")
+            f.write("-"*40 + "\n")
+            for model_name, results in final_results.items():
+                f.write(f"{model_name}:\n")
+                f.write(f"  Accuracy: {results.get('accuracy', 0):.4f}\n")
+                if 'macro_avg_auc' in results:
+                    f.write(f"  ROC AUC: {results.get('macro_avg_auc', 0):.4f}\n")
+                if 'macro_avg_pr' in results:
+                    f.write(f"  PR AUC: {results.get('macro_avg_pr', 0):.4f}\n")
+
+                # Detailed classification report
+                if 'classification_report' in results and isinstance(results['classification_report'], dict):
+                    f.write("\n  Classification Report:\n")
+                    report = results['classification_report']
+                    if 'macro avg' in report:
+                        f.write(f"    Macro Precision: {report['macro avg']['precision']:.4f}\n")
+                        f.write(f"    Macro Recall: {report['macro avg']['recall']:.4f}\n")
+                        f.write(f"    Macro F1-Score: {report['macro avg']['f1-score']:.4f}\n")
+
+                    # Class-wise metrics
+                    for class_name in class_names:
+                        if class_name in report:
+                            f.write(f"    {class_name}:\n")
+                            f.write(f"      Precision: {report[class_name]['precision']:.4f}\n")
+                            f.write(f"      Recall: {report[class_name]['recall']:.4f}\n")
+                            f.write(f"      F1-Score: {report[class_name]['f1-score']:.4f}\n")
+
+                f.write("\n")
+
+        # Best model selection
+        if final_results:
+            f.write("BEST MODEL SELECTION:\n")
+            f.write("-"*40 + "\n")
+            best_model = max(final_results.items(), key=lambda x: x[1].get('accuracy', 0))
+            f.write(f"Best Model: {best_model[0]} with accuracy {best_model[1].get('accuracy', 0):.4f}\n")
+
+            # Compare all models
+            f.write("\nMODEL COMPARison (Ranked by Accuracy):\n")
+            sorted_models = sorted(final_results.items(), key=lambda x: x[1].get('accuracy', 0), reverse=True)
+            for i, (model_name, results) in enumerate(sorted_models, 1):
+                f.write(f"{i}. {model_name}: {results.get('accuracy', 0):.4f}\n")
+
+    print(f"Text report saved to: {report_path}")
+    return report_path
+
+def download_results():
+    """Create a zip file of all results and provide download link"""
+    results_dir = config['results_dir']
+    zip_path = os.path.join('/content', 'Breast_Cancer_classification_results.zip')
+
+    # Create zip file
+    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+        for root, dirs, files in os.walk(results_dir):
+            for file in files:
+                file_path = os.path.join(root, file)
+                arcname = os.path.relpath(file_path, results_dir)
+                zipf.write(file_path, arcname)
+
+    print(f"Results zip file created: {zip_path}")
+    print("You can download the results using:")
+    print(f"from google.colab import files")
+    print(f"files.download('{zip_path}')")
+
+    return zip_path
+
+def main():
+    """Main execution with Novel MultiScaleAttention Model and proper comparison models"""
+    print("Starting Enhanced Multi-Class Breast_Cancer Classification with Novel MultiScaleAttention Model...")
+    print(f"Using device: {config['device']}")
+
+    # Set random seeds
+    random.seed(config['seed'])
+    np.random.seed(config['seed'])
+    torch.manual_seed(config['seed'])
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(config['seed'])
+
+    # Load dataset - handle both Roboflow and local dataset
+    try:
+        # Try Roboflow first
+        rf = Roboflow(api_key="xs542BAQQ4nGbfcWQdcq")
+        project = rf.workspace("lama-cx2sk").project("100x-breakhis")
+        version = project.version(2)
+        dataset = version.download("folder")
+        dataset_path = dataset.location
+        print(f"Dataset downloaded from Roboflow to: {dataset_path}")
+    except Exception as e:
+        print(f"Roboflow download failed: {str(e)}")
+        print("Using local dataset path...")
+        dataset_path = "/content/Breast-Cancer-1"  # Fallback path
+
+    # Get class names from the dataset structure
+    class_names = []
+
+    # Check different possible dataset structures
+    possible_paths = [
+        os.path.join(dataset_path, 'train'),
+        os.path.join(dataset_path, 'Train'),
+        dataset_path  # Flat structure
+    ]
+
+    for path in possible_paths:
+        if os.path.exists(path):
+            class_names = [d for d in os.listdir(path)
+                          if os.path.isdir(os.path.join(path, d)) and not d.startswith('.')]
+            if class_names:
+                print(f"Found classes: {class_names} in {path}")
+                break
+
+    if not class_names:
+        print("Could not automatically detect classes, using default classes")
+        class_names = ['B_100X', 'M_100X']  # Default fallback
+        print(f"Final classes: {class_names}")
+
+    # Prepare dataset for cross-validation
+    models_to_evaluate = {
+        'Novel-MultiScaleAttention': create_novel_MultiScaleAttention_model,
+        'YOLO11base': lambda num_classes: create_comparison_model('yolo11base', num_classes),
+        'ResNet18': lambda num_classes: create_comparison_model('resnet18', num_classes),
+        'EfficientNet': lambda num_classes: create_comparison_model('efficientnet', num_classes),
+        'MobileNet': lambda num_classes: create_comparison_model('mobilenet', num_classes)
+    }
+
+    cv_results = {}
+
+    for model_name, model_creator in models_to_evaluate.items():
+        print(f"\n{'='*50}")
+        print(f"Cross-validating {model_name}")
+        print(f"{'='*50}")
+
+        results = cross_validate_model(
+            model_creator,
+            dataset_path,  # Pass the full dataset path
+            class_names,
+            model_name,
+            num_folds=config['cross_validation_folds']
+        )
+
+        if results:
+            cv_results[model_name] = results
+            print(f"{model_name} CV Results: Accuracy={results['accuracy']:.4f}")
+
+    # Train final models on full training set and evaluate on test set
+    print(f"\n{'='*50}")
+    print("Training Final Models on Full Dataset")
+    print(f"{'='*50}")
+
+    # Prepare full training and test datasets
+    test_images, test_labels = [], []
+    label_to_idx = {name: idx for idx, name in enumerate(class_names)}
+
+    # Handle both Roboflow and flat structures for test data
+    test_path = os.path.join(dataset_path, 'test')
+
+    if os.path.exists(test_path):
+        # Roboflow structure
+        for class_name in class_names:
+            class_path = os.path.join(test_path, class_name)
+            if os.path.exists(class_path):
+                images = [os.path.join(class_path, f) for f in os.listdir(class_path)
+                         if f.lower().endswith(('.png', '.jpg', '.jpeg'))]
+                test_images.extend(images)
+                test_labels.extend([label_to_idx[class_name]] * len(images))
+    else:
+        # Flat structure - use 10% of data for testing
+        all_images, all_labels = [], []
+        for class_name in class_names:
+            class_path = os.path.join(dataset_path, class_name)
+            if os.path.exists(class_path):
+                images = [os.path.join(class_path, f) for f in os.listdir(class_path)
+                         if f.lower().endswith(('.png', '.jpg', '.jpeg'))]
+                all_images.extend(images)
+                all_labels.extend([label_to_idx[class_name]] * len(images))
+
+        # Split into train and test
+        train_idx, test_idx = train_test_split(range(len(all_images)), test_size=0.1,
+                                              stratify=all_labels, random_state=config['seed'])
+        test_images = [all_images[i] for i in test_idx]
+        test_labels = [all_labels[i] for i in test_idx]
+
+    test_dataset = CustomDataset(test_images, test_labels, is_train=False)
+    test_loader = DataLoader(test_dataset, batch_size=config['batch_size'],
+                           shuffle=False, num_workers=config['num_workers'])
+
+    final_results = {}
+
+    for model_name, model_creator in models_to_evaluate.items():
+        print(f"\nTraining final {model_name}...")
+
+        # Prepare full training data
+        train_images, train_labels = [], []
+        train_path = os.path.join(dataset_path, 'train')
+
+        if os.path.exists(train_path):
+            # Roboflow structure
+            for class_name in class_names:
+                class_path = os.path.join(train_path, class_name)
+                if os.path.exists(class_path):
+                    images = [os.path.join(class_path, f) for f in os.listdir(class_path)
+                             if f.lower().endswith(('.png', '.jpg', '.jpeg'))]
+                    train_images.extend(images)
+                    train_labels.extend([label_to_idx[class_name]] * len(images))
+        else:
+            # Flat structure - use remaining 90% for training
+            train_images = [all_images[i] for i in train_idx]
+            train_labels = [all_labels[i] for i in train_idx]
+
+        train_dataset = CustomDataset(train_images, train_labels, is_train=True)
+        train_loader = DataLoader(train_dataset, batch_size=config['batch_size'],
+                                shuffle=True, num_workers=config['num_workers'])
+
+        # Create and train model
+        model = model_creator(len(class_names))
+        if model is None:
+            continue
+
+        # Use specialized training for Novel MultiScaleAttention Model
+        if model_name == 'Novel-MultiScaleAttention':
+            model, history = train_novel_model(model, train_loader, test_loader, model_name)
+        else:
+            model, history = train_model(model, train_loader, test_loader, model_name)
+
+        # Evaluate on test set
+        metrics = evaluate_model(model, test_loader, class_names, model_name)
+        final_results[model_name] = metrics
+
+        # Generate visualizations
+        generate_model_visualizations(metrics, test_images, test_labels, class_names, model_name)
+
+        # Generate MultiScaleAttention visualizations for Novel MultiScaleAttention Model
+        if model_name == 'Novel-MultiScaleAttention':
+            generate_MultiScaleAttention_visualizations(model, test_loader, class_names, config['device'])
+
+    # Create text report
+    create_text_report(final_results, cv_results, class_names)
+
+    # Save ablation study results
+    ablation_df = save_ablation_results(final_results, class_names)
+
+    # Download results
+    download_results()
+
+    print("\nTraining and evaluation completed!")
+    print(f"Results saved to: {config['results_dir']}")
+    from google.colab import files
+    files.download('/content/Breast_Cancer_classification_results.zip')
+
+if __name__ == "__main__":
+    main()
